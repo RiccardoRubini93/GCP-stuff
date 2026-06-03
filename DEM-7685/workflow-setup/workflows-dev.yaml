@@ -1,0 +1,144 @@
+# workflow-fidelity.yaml
+main:
+  params: [args]
+  steps:
+
+    - init:
+        assign:
+          - project_id: "c4m-customer-activation"
+          - export_date: ${default(map.get(args, "export_date"), text.substring(time.format(sys.now()), 0, 10))}
+          - cf_url: "https://europe-west1-c4m-customer-activation.cloudfunctions.net/cf-bq-to-sftp-fidelity-dev"
+          - wait_seconds: ${default(map.get(args, "wait_seconds"), 1800)}
+          - only_chunk_id: ${map.get(args, "only_chunk_id")}
+
+    - log_init:
+        call: sys.log
+        args:
+          text: ${"Avvio workflow | export_date=" + export_date + " | wait_between_chunks=" + string(wait_seconds) + "s" + if(only_chunk_id != null, " | RECOVERY chunk_id=" + string(only_chunk_id), "")}
+          severity: INFO
+
+    - check_recovery_mode:
+        switch:
+          - condition: ${only_chunk_id != null}
+            next: init_single_chunk
+
+    - query_chunks:
+        call: googleapis.bigquery.v2.jobs.query
+        args:
+          projectId: ${project_id}
+          body:
+            query: ${"SELECT DISTINCT chunk_id FROM `c4m-customer-activation.demand_7685_public.public___customer_fidelity_subscription_kpi_7685_v2` WHERE DATE(last_update_date) = '" + export_date + "' ORDER BY chunk_id"}
+            useLegacySql: false
+            timeoutMs: 60000
+        result: bq_response
+
+    - extract_chunks:
+        assign:
+          - chunks: []
+          - rows: ${default(map.get(bq_response, "rows"), [])}
+
+    - build_list:
+        for:
+          value: row
+          in: ${rows}
+          steps:
+            - append_chunk:
+                assign:
+                  - chunks: ${list.concat(chunks, int(row.f[0].v))}
+
+    - check_chunks:
+        switch:
+          - condition: ${len(chunks) == 0}
+            raise:
+              code: 404
+              message: ${"Nessun chunk trovato per export_date=" + export_date}
+        next: log_chunks_found
+
+    - init_single_chunk:
+        assign:
+          - chunks: ${list.concat([], only_chunk_id)}
+
+    - log_chunks_found:
+        call: sys.log
+        args:
+          text: ${"Trovati " + string(len(chunks)) + " chunk per " + export_date + " - " + json.encode_to_string(chunks)}
+          severity: INFO
+
+    - init_loop:
+        assign:
+          - chunk_index: 0
+          - chunks_done: []
+
+    - loop_chunks:
+        for:
+          value: chunk_id
+          in: ${chunks}
+          steps:
+
+            - record_start:
+                assign:
+                  - t_start: ${sys.now()}
+                  - t_start_fmt: ${time.format(sys.now())}
+
+            - log_chunk_start:
+                call: sys.log
+                args:
+                  text: ${"[" + string(chunk_index + 1) + "/" + string(len(chunks)) + "] Invio chunk_id=" + string(chunk_id) + " avviato alle " + t_start_fmt}
+                  severity: INFO
+
+            - call_cf:
+                try:
+                  call: http.post
+                  args:
+                    url: ${cf_url}
+                    auth:
+                      type: OIDC
+                    headers:
+                      Content-Type: application/json
+                    body:
+                      chunk_id: ${chunk_id}
+                    timeout: 1800
+                  result: cf_result
+                except:
+                  as: e
+                  steps:
+                    - log_error:
+                        call: sys.log
+                        args:
+                          text: ${"[" + string(chunk_index + 1) + "/" + string(len(chunks)) + "] ERRORE chunk_id=" + string(chunk_id) + " dopo " + string(int(sys.now() - t_start)) + "s - " + json.encode_to_string(e)}
+                          severity: ERROR
+                    - raise_error:
+                        raise: ${e}
+
+            - log_chunk_ok:
+                call: sys.log
+                args:
+                  text: ${"[" + string(chunk_index + 1) + "/" + string(len(chunks)) + "] chunk_id=" + string(chunk_id) + " completato. HTTP=" + string(cf_result.code) + " elapsed=" + string(int(sys.now() - t_start)) + "s"}
+                  severity: INFO
+
+            - update_state:
+                assign:
+                  - chunks_done: ${list.concat(chunks_done, chunk_id)}
+                  - chunk_index: ${chunk_index + 1}
+
+            - wait_if_not_last:
+                switch:
+                  - condition: ${chunk_index < len(chunks)}
+                    steps:
+                      - log_wait:
+                          call: sys.log
+                          args:
+                            text: ${"Attesa " + string(wait_seconds) + "s prima del prossimo chunk. Completati " + string(chunk_index) + "/" + string(len(chunks)) + " - " + json.encode_to_string(chunks_done)}
+                            severity: INFO
+                      - sleep:
+                          call: sys.sleep
+                          args:
+                            seconds: ${wait_seconds}
+                      - log_resume:
+                          call: sys.log
+                          args:
+                            text: ${"Ripreso. Prossimo chunk_id=" + string(chunks[chunk_index]) + " (" + string(chunk_index + 1) + "/" + string(len(chunks)) + ")"}
+                            severity: INFO
+
+    - done:
+        return: ${"Completato " + string(len(chunks_done)) + "/" + string(len(chunks)) + " chunk per " + export_date + " - IDs " + json.encode_to_string(chunks_done)}

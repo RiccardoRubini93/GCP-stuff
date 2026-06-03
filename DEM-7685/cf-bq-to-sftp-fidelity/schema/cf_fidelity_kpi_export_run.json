@@ -1,0 +1,74 @@
+[
+  {
+    "name": "run_id",
+    "type": "STRING",
+    "mode": "REQUIRED",
+    "description": "UUID generated for each export invocation. Primary key."
+  },
+  {
+    "name": "export_date",
+    "type": "DATE",
+    "mode": "REQUIRED",
+    "description": "Date of the export (UTC+1). Used as partition key and for the idempotency check."
+  },
+  {
+    "name": "export_datetime",
+    "type": "DATETIME",
+    "mode": "REQUIRED",
+    "description": "Exact timestamp of the export (UTC+1)."
+  },
+  {
+    "name": "source_table",
+    "type": "STRING",
+    "mode": "REQUIRED",
+    "description": "Fully-qualified BigQuery source table (project.dataset.table)."
+  },
+  {
+    "name": "env",
+    "type": "STRING",
+    "mode": "REQUIRED",
+    "description": "Runtime environment: dev or prod."
+  },
+  {
+    "name": "sftp_host",
+    "type": "STRING",
+    "mode": "REQUIRED",
+    "description": "SFTP hostname used for the upload."
+  },
+  {
+    "name": "sftp_remote_dir",
+    "type": "STRING",
+    "mode": "REQUIRED",
+    "description": "Remote directory on the SFTP server where the file was written."
+  },
+  {
+    "name": "file_name",
+    "type": "STRING",
+    "mode": "REQUIRED",
+    "description": "CSV filename written on the SFTP server."
+  },
+  {
+    "name": "row_count",
+    "type": "INTEGER",
+    "mode": "REQUIRED",
+    "description": "Number of rows exported. 0 when status = FAILED."
+  },
+  {
+    "name": "status",
+    "type": "STRING",
+    "mode": "REQUIRED",
+    "description": "Outcome of the run: SUCCESS or FAILED."
+  },
+  {
+    "name": "chunk_id",
+    "type": "INTEGER",
+    "mode": "NULLABLE",
+    "description": "Source chunk_id processed in this log entry. One row is written per chunk on SUCCESS. NULL when the failure occurred before any chunk was read."
+  },
+  {
+    "name": "error_message",
+    "type": "STRING",
+    "mode": "NULLABLE",
+    "description": "Error description when status = FAILED. NULL on SUCCESS."
+  }
+]

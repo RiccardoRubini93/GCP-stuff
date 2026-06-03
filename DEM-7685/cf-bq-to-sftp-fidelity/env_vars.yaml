@@ -1,0 +1,23 @@
+# env_vars.yaml
+# Non-sensitive environment variables passed to the Cloud Function via
+#   gcloud functions deploy --env-vars-file env_vars.yaml
+#
+# DO NOT put secrets here (SFTP_USER, SFTP_PASSWORD).
+# Those are managed via Secret Manager and injected by deploy.ps1.
+#
+# Duplicate this file for each target environment:
+#   env_vars.dev.yaml   → ENV=dev,  DRY_RUN=true, DRY_RUN_LOG=true  (safe to test, logs to BQ)
+#   env_vars.prod.yaml  → ENV=prod, DRY_RUN=false, DRY_RUN_LOG=false
+
+GOOGLE_CLOUD_PROJECT: "c4m-customer-activation"
+ENV: "dev"
+BQ_LOG_DATASET: "dev"
+DAYS_CHECK_UPDATES: "365"
+DRY_RUN: "true"
+DRY_RUN_LOG: "true"
+MAX_CHUNKS: "0"
+BQ_SOURCE_TABLE: "c4m-customer-activation.demand_7685_public.public___customer_fidelity_subscription_kpi_7685_v2"
+GCS_BACKUP_BUCKET: "c4m-activation-demand-7685"
+SFTP_HOST: "ftp.s7.exacttarget.com"
+SFTP_PORT: "22"
+SFTP_REMOTE_DIR: "GruppoCalzedonia/Import/HK_QA/Customer_fidelity_subscription_kpi"

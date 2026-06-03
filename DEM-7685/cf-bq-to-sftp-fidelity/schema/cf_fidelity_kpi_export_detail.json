@@ -1,0 +1,38 @@
+[
+  {
+    "name": "run_id",
+    "type": "STRING",
+    "mode": "REQUIRED",
+    "description": "FK → cf_fidelity_kpi_export_run.run_id. Groups all records belonging to one export run."
+  },
+  {
+    "name": "export_date",
+    "type": "DATE",
+    "mode": "REQUIRED",
+    "description": "Date of the export (UTC+1). Used as partition key. Must match the run table."
+  },
+  {
+    "name": "chunk_id",
+    "type": "INTEGER",
+    "mode": "NULLABLE",
+    "description": "Source chunk_id this record belonged to."
+  },
+  {
+    "name": "row_num",
+    "type": "INTEGER",
+    "mode": "NULLABLE",
+    "description": "Source row_num within the chunk."
+  },
+  {
+    "name": "customer_code",
+    "type": "STRING",
+    "mode": "NULLABLE",
+    "description": "Customer identifier extracted from the source row (e.g. CUSTOMER_CODE, SubscriberKey). NULL when no recognisable key column is present."
+  },
+  {
+    "name": "row_data",
+    "type": "STRING",
+    "mode": "REQUIRED",
+    "description": "Full source row serialised as a JSON object. Schema-agnostic: adapts automatically when the source table structure changes."
+  }
+]
