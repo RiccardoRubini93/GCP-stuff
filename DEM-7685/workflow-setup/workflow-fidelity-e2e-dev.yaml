@@ -1,4 +1,6 @@
-# workflow-fidelity.yaml
+# workflow-fidelity-e2e.yaml
+# Flusso end-to-end: Dataform -> query chunk BQ -> invio sequenziale di tutti i chunk alla CF.
+# Per il recupero di un singolo chunk fallito usare workflow-fidelity-recovery-dev.yaml.
 main:
   params: [args]
   steps:
@@ -9,18 +11,108 @@ main:
           - export_date: ${default(map.get(args, "export_date"), text.substring(time.format(sys.now()), 0, 10))}
           - cf_url: "https://europe-west1-c4m-customer-activation.cloudfunctions.net/cf-bq-to-sftp-fidelity-dev"
           - wait_seconds: ${default(map.get(args, "wait_seconds"), 1800)}
-          - only_chunk_id: ${map.get(args, "only_chunk_id")}
 
     - log_init:
         call: sys.log
         args:
-          text: ${"Avvio workflow | export_date=" + export_date + " | wait_between_chunks=" + string(wait_seconds) + "s" + if(only_chunk_id != null, " | RECOVERY chunk_id=" + string(only_chunk_id), "")}
+          text: ${"Avvio workflow E2E | export_date=" + export_date + " | wait_between_chunks=" + string(wait_seconds) + "s"}
           severity: INFO
 
-    - check_recovery_mode:
+    # ── DATAFORM TRIGGER ─────────────────────────────────────────────────
+    - init_dataform_vars:
+        assign:
+          - dataform_location: "europe-west1"
+          - dataform_repo: "NOME_TUO_REPOSITORY_DATAFORM"
+          - dataform_base_url: ${"https://dataform.googleapis.com/v1beta1/projects/" + project_id + "/locations/" + dataform_location + "/repositories/" + dataform_repo}
+          - dataform_poll_interval: 30
+          - dataform_timeout: 3600
+
+    - log_dataform_start:
+        call: sys.log
+        args:
+          text: ${"Avvio Dataform workflow invocation su repo=" + dataform_repo + " per export_date=" + export_date}
+          severity: INFO
+
+    - trigger_dataform:
+        call: http.post
+        args:
+          url: ${dataform_base_url + "/workflowInvocations"}
+          auth:
+            type: OAuth2
+          headers:
+            Content-Type: application/json
+          body:
+            compilationResult: {}
+            invocationConfig:
+              includedTags:
+                - "fidelity_export"
+              transitiveDependenciesIncluded: true
+              transitiveDependentsIncluded: false
+              fullyRefreshIncrementalTablesEnabled: false
+        result: dataform_create_result
+
+    - extract_invocation_name:
+        assign:
+          - invocation_name: ${dataform_create_result.body.name}
+          - dataform_elapsed: 0
+
+    - log_dataform_invocation:
+        call: sys.log
+        args:
+          text: '${"Dataform invocation creata: " + invocation_name}'
+          severity: INFO
+
+    - poll_dataform:
+        call: http.get
+        args:
+          url: ${"https://dataform.googleapis.com/v1beta1/" + invocation_name}
+          auth:
+            type: OAuth2
+        result: dataform_poll_result
+
+    - check_dataform_status:
         switch:
-          - condition: ${only_chunk_id != null}
-            next: init_single_chunk
+          - condition: ${dataform_poll_result.body.state == "SUCCEEDED"}
+            next: log_dataform_ok
+          - condition: ${dataform_poll_result.body.state == "FAILED" or dataform_poll_result.body.state == "CANCELLED"}
+            steps:
+              - log_dataform_error:
+                  call: sys.log
+                  args:
+                    text: ${"Dataform FALLITO - state=" + dataform_poll_result.body.state + " - invocation=" + invocation_name}
+                    severity: ERROR
+              - raise_dataform_error:
+                  raise:
+                    code: 500
+                    message: ${"Dataform workflow fallito con stato=" + dataform_poll_result.body.state}
+          - condition: ${dataform_elapsed >= dataform_timeout}
+            steps:
+              - log_dataform_timeout:
+                  call: sys.log
+                  args:
+                    text: ${"Dataform TIMEOUT dopo " + string(dataform_elapsed) + "s - invocation=" + invocation_name}
+                    severity: ERROR
+              - raise_dataform_timeout:
+                  raise:
+                    code: 504
+                    message: ${"Dataform timeout dopo " + string(dataform_elapsed) + "s"}
+
+    - wait_dataform:
+        call: sys.sleep
+        args:
+          seconds: ${dataform_poll_interval}
+
+    - update_dataform_elapsed:
+        assign:
+          - dataform_elapsed: ${dataform_elapsed + dataform_poll_interval}
+        next: poll_dataform
+
+    - log_dataform_ok:
+        call: sys.log
+        args:
+          text: ${"Dataform completato con successo in ~" + string(dataform_elapsed) + "s - " + invocation_name}
+          severity: INFO
+    # ── FINE DATAFORM TRIGGER ────────────────────────────────────────────
 
     - query_chunks:
         call: googleapis.bigquery.v2.jobs.query
@@ -52,11 +144,6 @@ main:
             raise:
               code: 404
               message: ${"Nessun chunk trovato per export_date=" + export_date}
-        next: log_chunks_found
-
-    - init_single_chunk:
-        assign:
-          - chunks: ${list.concat([], only_chunk_id)}
 
     - log_chunks_found:
         call: sys.log

@@ -1,0 +1,68 @@
+# workflow-fidelity-recovery.yaml
+# Recovery workflow: re-invio di un singolo chunk gia' presente in BigQuery.
+# NON esegue Dataform e NON interroga BigQuery: assume che i dati siano gia' pronti
+# e che il chunk sia gia' stato identificato come fallito tramite log o tabella di run.
+#
+# Esempio di invocazione:
+#   gcloud workflows run workflow-fidelity-recovery-dev \
+#     --data='{"chunk_id": 17}'
+main:
+  params: [args]
+  steps:
+
+    - init:
+        assign:
+          - project_id: "c4m-customer-activation"
+          - cf_url: "https://europe-west1-c4m-customer-activation.cloudfunctions.net/cf-bq-to-sftp-fidelity-dev"
+          - chunk_id: ${map.get(args, "chunk_id")}
+
+    - validate_input:
+        switch:
+          - condition: ${chunk_id == null}
+            raise:
+              code: 400
+              message: "Parametro obbligatorio mancante: chunk_id"
+
+    - record_start:
+        assign:
+          - t_start: ${sys.now()}
+          - t_start_fmt: ${time.format(sys.now())}
+
+    - log_recovery_start:
+        call: sys.log
+        args:
+          text: ${"RECOVERY | invio chunk_id=" + string(chunk_id) + " avviato alle " + t_start_fmt}
+          severity: INFO
+
+    - call_cf:
+        try:
+          call: http.post
+          args:
+            url: ${cf_url}
+            auth:
+              type: OIDC
+            headers:
+              Content-Type: application/json
+            body:
+              chunk_id: ${chunk_id}
+            timeout: 1800
+          result: cf_result
+        except:
+          as: e
+          steps:
+            - log_error:
+                call: sys.log
+                args:
+                  text: ${"RECOVERY ERRORE chunk_id=" + string(chunk_id) + " dopo " + string(int(sys.now() - t_start)) + "s - " + json.encode_to_string(e)}
+                  severity: ERROR
+            - raise_error:
+                raise: ${e}
+
+    - log_recovery_ok:
+        call: sys.log
+        args:
+          text: ${"RECOVERY OK chunk_id=" + string(chunk_id) + " HTTP=" + string(cf_result.code) + " elapsed=" + string(int(sys.now() - t_start)) + "s"}
+          severity: INFO
+
+    - done:
+        return: ${"Recovery completato per chunk_id=" + string(chunk_id) + " in " + string(int(sys.now() - t_start)) + "s"}

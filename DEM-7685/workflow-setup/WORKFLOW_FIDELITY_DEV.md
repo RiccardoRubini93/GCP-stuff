@@ -1,6 +1,11 @@
 # workflow-fidelity-dev — Documentazione operativa
 
-**Revisione attuale:** `000007-d8d`  
+> Quick reference su deploy e trigger: [README.md](README.md).
+
+**Architettura a due workflow:**
+- `workflow-fidelity-e2e-dev` — flusso giornaliero completo (Dataform + tutti i chunk)
+- `workflow-fidelity-recovery-dev` — re-invio di un singolo chunk fallito
+
 **Regione:** `europe-west1`  
 **Progetto GCP:** `c4m-customer-activation`  
 **Service Account:** `workflow-executor-sa@c4m-customer-activation.iam.gserviceaccount.com`
@@ -9,9 +14,13 @@
 
 ## Panoramica
 
-Il workflow orchestra l'esportazione giornaliera dei KPI fedeltà da BigQuery verso SFTP (Salesforce Marketing Cloud). L'esportazione avviene **chunk per chunk**: ogni chunk corrisponde a un sottoinsieme di clienti pre-partizionato nella tabella sorgente tramite la colonna `chunk_id`.
+Il workflow E2E orchestra l'esportazione giornaliera dei KPI fedeltà da BigQuery verso SFTP (Salesforce Marketing Cloud). L'esportazione avviene **chunk per chunk**: ogni chunk corrisponde a un sottoinsieme di clienti pre-partizionato nella tabella sorgente tramite la colonna `chunk_id`.
+
+Prima dell'invio dei chunk il workflow triggera un'**invocazione Dataform** e ne attende il completamento, per garantire che la tabella sorgente sia aggiornata.
 
 Il workflow invoca la Cloud Function `cf-bq-to-sftp-fidelity-dev` una volta per ogni chunk, passando il `chunk_id` nel payload HTTP. Tra un chunk e il successivo viene inserita un'attesa configurabile (default 30 min) per rispettare i limiti di rate del server SFTP.
+
+Quando un singolo chunk fallisce, si usa il workflow di **recovery** dedicato che salta Dataform e BQ discovery e invia direttamente il chunk indicato.
 
 ---
 
@@ -21,7 +30,9 @@ Il workflow invoca la Cloud Function `cf-bq-to-sftp-fidelity-dev` una volta per 
 Cloud Scheduler (opz.)
         │
         ▼
-workflow-fidelity-dev  (Cloud Workflows)
+workflow-fidelity-e2e-dev  (Cloud Workflows)
+        │
+        ├─ Dataform: trigger workflowInvocation → polling fino a SUCCEEDED
         │
         ├─ BQ: SELECT DISTINCT chunk_id WHERE last_update_date = export_date
         │
@@ -39,6 +50,11 @@ workflow-fidelity-dev  (Cloud Workflows)
         │       └─ sys.sleep(wait_seconds)  ← saltato dopo l'ultimo chunk
         │
         └─ return "Completato N/N chunk per YYYY-MM-DD - IDs [...]"
+
+
+workflow-fidelity-recovery-dev  (workflow separato per single-chunk replay)
+        │
+        └─ HTTP POST → cf-bq-to-sftp-fidelity-dev  { chunk_id }
 ```
 
 ---
@@ -56,37 +72,44 @@ workflow-fidelity-dev  (Cloud Workflows)
 
 ## Parametri di invocazione
 
+### Workflow E2E (`workflow-fidelity-e2e-dev`)
+
 | Parametro | Tipo | Default | Descrizione |
 |---|---|---|---|
 | `export_date` | `string` `YYYY-MM-DD` | oggi | Data di riferimento per filtrare i chunk in BQ (`DATE(last_update_date) = export_date`) |
 | `wait_seconds` | `int` | `1800` (30 min) | Secondi di attesa tra un chunk e il successivo |
-| `only_chunk_id` | `int` | `null` | Se valorizzato: modalità recovery — viene esportato solo quel chunk, saltando la BQ discovery |
+
+### Workflow Recovery (`workflow-fidelity-recovery-dev`)
+
+| Parametro | Tipo | Obbligatorio | Descrizione |
+|---|---|---|---|
+| `chunk_id` | `int` | ✅ | ID del chunk da rieseguire singolarmente |
 
 ### Esempi di invocazione
 
 ```powershell
-# Run normale - tutti i chunk di oggi, 30 min di attesa
-gcloud workflows run workflow-fidelity-dev \
-  --location=europe-west1 \
-  --data='{}' \
+# E2E - tutti i chunk di oggi, 30 min di attesa
+gcloud workflows run workflow-fidelity-e2e-dev `
+  --location=europe-west1 `
+  --data='{}' `
   --project=c4m-customer-activation
 
-# Run normale con data specifica
-gcloud workflows run workflow-fidelity-dev \
-  --location=europe-west1 \
-  --data='{"export_date":"2026-05-31"}' \
+# E2E con data specifica
+gcloud workflows run workflow-fidelity-e2e-dev `
+  --location=europe-west1 `
+  --data='{\"export_date\":\"2026-05-31\"}' `
   --project=c4m-customer-activation
 
-# Recovery chunk singolo
-gcloud workflows run workflow-fidelity-dev \
-  --location=europe-west1 \
-  --data='{"export_date":"2026-05-31","only_chunk_id":2}' \
+# E2E test veloce (tutti i chunk, 10s di attesa)
+gcloud workflows run workflow-fidelity-e2e-dev `
+  --location=europe-west1 `
+  --data='{\"export_date\":\"2026-05-31\",\"wait_seconds\":10}' `
   --project=c4m-customer-activation
 
-# Test veloce (tutti i chunk, 10s di attesa)
-gcloud workflows run workflow-fidelity-dev \
-  --location=europe-west1 \
-  --data='{"export_date":"2026-05-31","wait_seconds":10}' \
+# Recovery di un singolo chunk fallito
+gcloud workflows run workflow-fidelity-recovery-dev `
+  --location=europe-west1 `
+  --data='{\"chunk_id\":2}' `
   --project=c4m-customer-activation
 ```
 
@@ -94,15 +117,28 @@ gcloud workflows run workflow-fidelity-dev \
 
 ## Flusso di esecuzione dettagliato
 
-### Modalità normale (`only_chunk_id` non specificato)
+### Workflow E2E (`workflow-fidelity-e2e-dev`)
 
 ```
 init
-  └─ legge export_date, wait_seconds, only_chunk_id (null)
+  └─ legge export_date, wait_seconds
 log_init
-  └─ "Avvio workflow | export_date=... | wait_between_chunks=1800s"
-check_recovery_mode
-  └─ only_chunk_id == null → continua
+  └─ "Avvio workflow E2E | export_date=... | wait_between_chunks=1800s"
+
+[DATAFORM TRIGGER]
+init_dataform_vars
+  └─ dataform_repo, location, poll_interval=30s, timeout=3600s
+trigger_dataform
+  └─ POST /workflowInvocations  → invocation_name
+poll_dataform (loop)
+  ├─ GET /workflowInvocations/{name}  ogni 30s
+  ├─ state == SUCCEEDED → prosegui
+  ├─ state == FAILED/CANCELLED → RAISE 500
+  └─ elapsed >= 3600 → RAISE 504 (timeout)
+log_dataform_ok
+  └─ "Dataform completato con successo in ~Xs"
+
+[BQ DISCOVERY + LOOP CHUNK]
 query_chunks
   └─ BQ query: SELECT DISTINCT chunk_id ... ORDER BY chunk_id
 extract_chunks / build_list
@@ -127,24 +163,25 @@ done
   └─ return "Completato 3/3 chunk per 2026-05-31 - IDs [1,2,3]"
 ```
 
-### Modalità recovery (`only_chunk_id` specificato)
+### Workflow Recovery (`workflow-fidelity-recovery-dev`)
 
 ```
-init / log_init
-  └─ "Avvio workflow | ... | RECOVERY chunk_id=2"
-check_recovery_mode
-  └─ only_chunk_id != null → JUMP a init_single_chunk
-init_single_chunk
-  └─ chunks = [2]  (lista con un solo elemento)
-log_chunks_found
-  └─ "Trovati 1 chunk per 2026-05-31 - [2]"
-loop_chunks (una sola iterazione):
-  ├─ call_cf: HTTP POST { chunk_id: 2 }
-  │     └─ la CF verifica idempotency: se già SUCCESS → skip (200)
-  │     └─ se non esportato → esporta normalmente
-  └─ wait_if_not_last: chunk_index=1 == len(chunks)=1 → NO sleep
+init
+  └─ legge chunk_id (obbligatorio)
+validate_input
+  └─ se chunk_id == null → RAISE 400
+record_start
+  └─ salva t_start
+log_recovery_start
+  └─ "RECOVERY | invio chunk_id=N avviato alle HH:MM:SS"
+call_cf
+  ├─ HTTP POST { chunk_id: N } timeout=1800s
+  │     └─ la CF applica idempotency: se già SUCCESS → skip (200)
+  └─ on error → log_error + raise
+log_recovery_ok
+  └─ "RECOVERY OK chunk_id=N HTTP=200 elapsed=Xs"
 done
-  └─ return "Completato 1/1 chunk per 2026-05-31 - IDs [2]"
+  └─ return "Recovery completato per chunk_id=N in Xs"
 ```
 
 ---
@@ -210,13 +247,24 @@ Secrets (via Secret Manager, non in env_vars.yaml):
 - **Condizione:** la chiamata HTTP POST alla CF fallisce (timeout dopo 1800s, 5xx, connessione rifiutata)
 - **Comportamento:** step `call_cf` cattura l'eccezione, logga `ERRORE chunk_id=N dopo Xs`, poi ri-lancia l'eccezione — il workflow si interrompe con status FAILED
 - **I chunk successivi non vengono eseguiti**
-- **Azione:** verificare i log della CF, poi usare `only_chunk_id` per riprendere dal chunk fallito
+- **Azione:** verificare i log della CF, poi usare il **workflow di recovery** per riprendere dal chunk fallito
 
 ### 5. Recovery di un chunk fallito
-- **Condizione:** il workflow si è interrotto a metà (es. errore sul chunk 2 di 3)
-- **Azione:** invocare il workflow con `only_chunk_id=2` e `export_date=YYYY-MM-DD`
-- **Comportamento:** salta la BQ discovery, crea direttamente `chunks=[2]`, la CF esegue l'idempotency check (se già esportato → skip, altrimenti → esporta)
-- **Nota:** il chunk 1 già esportato non viene toccato; il chunk 3 deve essere eseguito separatamente se necessario
+- **Condizione:** il workflow E2E si è interrotto a metà (es. errore sul chunk 2 di 3)
+- **Azione:** invocare il workflow di recovery con `chunk_id=2`
+  ```powershell
+  gcloud workflows run workflow-fidelity-recovery-dev `
+    --location=europe-west1 `
+    --data='{\"chunk_id\":2}' `
+    --project=c4m-customer-activation
+  ```
+- **Comportamento:** il workflow di recovery salta Dataform e BQ discovery, invoca direttamente la CF con il `chunk_id` indicato. La CF esegue l'idempotency check (se già esportato → skip, altrimenti → esporta)
+- **Nota:** il chunk 1 già esportato non viene toccato; il chunk 3 deve essere lanciato con un'invocazione separata del recovery
+
+### 5b. Errore del Dataform trigger
+- **Condizione:** Dataform restituisce stato `FAILED` o `CANCELLED`, oppure non termina entro `dataform_timeout` (3600s default)
+- **Comportamento:** lo step `check_dataform_status` lancia `RAISE 500` (fail) o `RAISE 504` (timeout) — il workflow E2E si interrompe **prima** di toccare i chunk
+- **Azione:** investigare l'invocazione Dataform (nome loggato in `Dataform invocation creata: ...`), correggere il problema e rilanciare il workflow E2E
 
 ### 6. Invocazioni concorrenti della Cloud Function
 - **Condizione:** una run precedente del workflow è ancora in esecuzione quando ne parte una nuova
@@ -244,12 +292,22 @@ Secrets (via Secret Manager, non in env_vars.yaml):
 
 ## Deploy
 
-### Workflow
+### Workflow E2E
 ```powershell
 cd workflow-setup
-gcloud workflows deploy workflow-fidelity-dev `
+gcloud workflows deploy workflow-fidelity-e2e-dev `
   --location=europe-west1 `
-  --source=workflows-dev.yaml `
+  --source=workflow-fidelity-e2e-dev.yaml `
+  --service-account=workflow-executor-sa@c4m-customer-activation.iam.gserviceaccount.com `
+  --project=c4m-customer-activation
+```
+
+### Workflow Recovery
+```powershell
+cd workflow-setup
+gcloud workflows deploy workflow-fidelity-recovery-dev `
+  --location=europe-west1 `
+  --source=workflow-fidelity-recovery-dev.yaml `
   --service-account=workflow-executor-sa@c4m-customer-activation.iam.gserviceaccount.com `
   --project=c4m-customer-activation
 ```
@@ -269,4 +327,5 @@ cd cf-bq-to-sftp-fidelity
 |---|---|---|
 | `workflow-executor-sa` | Cloud Run service `cf-bq-to-sftp-fidelity-dev` | `roles/run.invoker` |
 | `workflow-executor-sa` | Progetto | `roles/bigquery.dataViewer` + `roles/bigquery.jobUser` |
+| `workflow-executor-sa` | Repository Dataform | `roles/dataform.editor` (richiesto per il trigger Dataform nell'E2E) |
 | SA della CF | Progetto | `roles/bigquery.dataEditor`, `roles/storage.objectCreator`, `roles/secretmanager.secretAccessor` |
